@@ -2,7 +2,9 @@ import argparse
 import base64
 import logging
 import sys
+import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -17,12 +19,13 @@ TOKEN_FILE = Path("credentials/token.json")
 OUTPUT_DIR = Path("output")
 INPUT_DIR = Path("input")
 VERIFIED_THREADS_FILE = INPUT_DIR / "verified_threads.txt"
+MAX_NUM_RETRIES = 10
 
 logger = logging.getLogger(__name__)
 
 
-def get_gmail_service() -> Resource:
-    """Authorize the user via OAuth 2.0 and return a Gmail API client."""
+def get_credentials() -> Credentials:
+    """Authorize the user via OAuth 2.0 and return the credentials."""
     creds: Credentials | None = None
 
     if TOKEN_FILE.exists():
@@ -39,6 +42,15 @@ def get_gmail_service() -> Resource:
 
         TOKEN_FILE.write_text(creds.to_json(), encoding="utf-8")
 
+    return creds
+
+
+def build_service(creds: Credentials) -> Resource:
+    """Build a Gmail API client from the given credentials.
+
+    The returned Resource is not thread-safe; callers should use one
+    service per thread.
+    """
     return build("gmail", "v1", credentials=creds)
 
 
@@ -76,57 +88,93 @@ def save_file(directory: Path, filename: str, data: bytes) -> Path:
     return target
 
 
-def download_attachments_from_threads(
+def download_thread_attachments(
     service: Resource,
+    thread_id: str,
+    output_dir: Path,
+    saved_files: list[Path],
+) -> None:
+    """Download all attachments from a single thread into ``output_dir``."""
+    thread = (
+        service.users()
+        .threads()
+        .get(userId="me", id=thread_id, format="full")
+        .execute(num_retries=MAX_NUM_RETRIES)
+    )
+
+    thread_dir = output_dir / thread_id
+    thread_dir.mkdir(parents=True, exist_ok=True)
+
+    for message in thread.get("messages", []):
+        msg_id = message["id"]
+        payload = message.get("payload", {})
+
+        for part in iter_attachment_parts(payload):
+            filename = part["filename"]
+            att_id = part["body"]["attachmentId"]
+
+            attachment = (
+                service.users()
+                .messages()
+                .attachments()
+                .get(userId="me", messageId=msg_id, id=att_id)
+                .execute(num_retries=MAX_NUM_RETRIES)
+            )
+
+            # The Gmail API returns base64url-encoded data
+            file_bytes = base64.urlsafe_b64decode(attachment["data"])
+            saved_path = save_file(thread_dir, filename, file_bytes)
+            saved_files.append(saved_path)
+            logger.info("Saved: %s", saved_path)
+
+
+def download_attachments_from_threads(
+    creds: Credentials,
     thread_ids: list[str],
     output_dir: Path = OUTPUT_DIR,
     verified_file: Path = VERIFIED_THREADS_FILE,
+    max_workers: int = 10,
 ) -> list[Path]:
-    """Download all attachments from the specified thread IDs."""
+    """Download all attachments from the specified thread IDs in parallel.
+
+    Each worker thread lazily builds its own Gmail service, since
+    googleapiclient Resources are not thread-safe.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
     saved_files: list[Path] = []
-
+    thread_local = threading.local()
+    verified_lock = threading.Lock()
+    counter_lock = threading.Lock()
+    processed = 0
     total = len(thread_ids)
-    for index, thread_id in enumerate(thread_ids, start=1):
-        remaining = total - index
+
+    def worker(thread_id: str) -> None:
+        nonlocal processed
+        service = getattr(thread_local, "service", None)
+        if service is None:
+            service = thread_local.service = build_service(creds)
+
+        download_thread_attachments(service, thread_id, output_dir, saved_files)
+
+        with verified_lock:
+            mark_thread_verified(thread_id, verified_file)
+        with counter_lock:
+            processed += 1
+            remaining = total - processed
         logger.info(
-            "[%d/%d] Processing thread %s (%d left)",
-            index, total, thread_id, remaining,
+            "[%d/%d] Processed thread %s (%d left)",
+            processed, total, thread_id, remaining,
         )
 
-        thread = (
-            service.users()
-            .threads()
-            .get(userId="me", id=thread_id, format="full")
-            .execute()
-        )
-
-        thread_dir = output_dir / thread_id
-        thread_dir.mkdir(parents=True, exist_ok=True)
-
-        for message in thread.get("messages", []):
-            msg_id = message["id"]
-            payload = message.get("payload", {})
-
-            for part in iter_attachment_parts(payload):
-                filename = part["filename"]
-                att_id = part["body"]["attachmentId"]
-
-                attachment = (
-                    service.users()
-                    .messages()
-                    .attachments()
-                    .get(userId="me", messageId=msg_id, id=att_id)
-                    .execute()
-                )
-
-                # The Gmail API returns base64url-encoded data
-                file_bytes = base64.urlsafe_b64decode(attachment["data"])
-                saved_path = save_file(thread_dir, filename, file_bytes)
-                saved_files.append(saved_path)
-                logger.info("Saved: %s", saved_path)
-
-        mark_thread_verified(thread_id, verified_file)
+    with ThreadPoolExecutor(
+        max_workers=max_workers, thread_name_prefix="worker"
+    ) as executor:
+        futures = {executor.submit(worker, tid): tid for tid in thread_ids}
+        for future, tid in futures.items():
+            try:
+                future.result()
+            except Exception:
+                logger.exception("Failed to process thread %s", tid)
 
     return saved_files
 
@@ -180,6 +228,12 @@ def parse_args() -> argparse.Namespace:
         help="Maximum number of threads to search through (default: all).",
     )
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=10,
+        help="Number of parallel download workers (default: 10).",
+    )
+    parser.add_argument(
         "--log-level",
         default="INFO",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -192,10 +246,11 @@ if __name__ == "__main__":
     args = parse_args()
     logging.basicConfig(
         level=args.log_level,
-        format="%(asctime)s %(levelname)s %(message)s",
+        format="%(asctime)s %(levelname)s [%(threadName)s] %(message)s",
         stream=sys.stdout,
     )
-    service = get_gmail_service()
+    creds = get_credentials()
+    service = build_service(creds)
 
     verified_ids = load_verified_threads()
     logger.info("Skipping %d already verified threads.", len(verified_ids))
@@ -212,4 +267,6 @@ if __name__ == "__main__":
         logger.warning("No unprocessed threads with attachments found.")
     else:
         logger.info("Found %d new threads with attachments.", len(thread_ids))
-        download_attachments_from_threads(service, thread_ids)
+        download_attachments_from_threads(
+            creds, thread_ids, max_workers=args.workers
+        )
