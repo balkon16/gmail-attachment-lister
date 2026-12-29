@@ -1,4 +1,7 @@
+import argparse
 import base64
+import logging
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -12,6 +15,10 @@ SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
 CREDENTIALS_FILE = Path("credentials/credentials.json")
 TOKEN_FILE = Path("credentials/token.json")
 OUTPUT_DIR = Path("output")
+INPUT_DIR = Path("input")
+VERIFIED_THREADS_FILE = INPUT_DIR / "verified_threads.txt"
+
+logger = logging.getLogger(__name__)
 
 
 def get_gmail_service() -> Resource:
@@ -48,16 +55,23 @@ def iter_attachment_parts(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
         yield from iter_attachment_parts(part)
 
 
-def save_unique_file(directory: Path, filename: str, data: bytes) -> Path:
-    """Save a file, appending a counter if the filename already exists."""
-    safe_name = Path(filename).name
-    target = directory / safe_name
+def load_verified_threads(path: Path = VERIFIED_THREADS_FILE) -> set[str]:
+    """Load the set of thread IDs that were already fully processed."""
+    if not path.exists():
+        return set()
+    return {line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()}
 
-    counter = 1
-    while target.exists():
-        target = directory / f"{Path(safe_name).stem}_{counter}{Path(safe_name).suffix}"
-        counter += 1
 
+def mark_thread_verified(thread_id: str, path: Path = VERIFIED_THREADS_FILE) -> None:
+    """Record a thread ID as fully processed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(thread_id + "\n")
+
+
+def save_file(directory: Path, filename: str, data: bytes) -> Path:
+    """Save a file, overwriting it if it already exists."""
+    target = directory / Path(filename).name
     target.write_bytes(data)
     return target
 
@@ -66,18 +80,29 @@ def download_attachments_from_threads(
     service: Resource,
     thread_ids: list[str],
     output_dir: Path = OUTPUT_DIR,
+    verified_file: Path = VERIFIED_THREADS_FILE,
 ) -> list[Path]:
     """Download all attachments from the specified thread IDs."""
     output_dir.mkdir(parents=True, exist_ok=True)
     saved_files: list[Path] = []
 
-    for thread_id in thread_ids:
+    total = len(thread_ids)
+    for index, thread_id in enumerate(thread_ids, start=1):
+        remaining = total - index
+        logger.info(
+            "[%d/%d] Processing thread %s (%d left)",
+            index, total, thread_id, remaining,
+        )
+
         thread = (
             service.users()
             .threads()
             .get(userId="me", id=thread_id, format="full")
             .execute()
         )
+
+        thread_dir = output_dir / thread_id
+        thread_dir.mkdir(parents=True, exist_ok=True)
 
         for message in thread.get("messages", []):
             msg_id = message["id"]
@@ -97,35 +122,94 @@ def download_attachments_from_threads(
 
                 # The Gmail API returns base64url-encoded data
                 file_bytes = base64.urlsafe_b64decode(attachment["data"])
-                saved_path = save_unique_file(output_dir, filename, file_bytes)
+                saved_path = save_file(thread_dir, filename, file_bytes)
                 saved_files.append(saved_path)
-                print(f"Saved: {saved_path}")
+                logger.info("Saved: %s", saved_path)
+
+        mark_thread_verified(thread_id, verified_file)
 
     return saved_files
 
 
-def find_thread_ids(service: Resource, query: str, max_results: int = 10) -> list[str]:
-    """Return a list of thread IDs matching the Gmail search query."""
-    response = (
-        service.users()
-        .threads()
-        .list(userId="me", q=query, maxResults=max_results)
-        .execute()
+def find_thread_ids(
+    service: Resource,
+    query: str,
+    max_threads: int | None = None,
+    skip_ids: set[str] | None = None,
+) -> list[str]:
+    """Return IDs of threads matching the Gmail search query (paginated).
+
+    Threads present in ``skip_ids`` are excluded and do not count
+    towards ``max_threads``.
+    """
+    skip_ids = skip_ids or set()
+    thread_ids: list[str] = []
+    page_token: str | None = None
+
+    while True:
+        if max_threads is not None and len(thread_ids) >= max_threads:
+            break
+
+        response = (
+            service.users()
+            .threads()
+            .list(userId="me", q=query, maxResults=500, pageToken=page_token)
+            .execute()
+        )
+        thread_ids.extend(
+            t["id"] for t in response.get("threads", []) if t["id"] not in skip_ids
+        )
+
+        page_token = response.get("nextPageToken")
+        if not page_token:
+            break
+
+    if max_threads is not None:
+        thread_ids = thread_ids[:max_threads]
+    return thread_ids
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Download all attachments from Gmail threads matching a search."
     )
-    threads = response.get("threads", [])
-    return [t["id"] for t in threads]
+    parser.add_argument(
+        "--max-threads",
+        type=int,
+        default=None,
+        help="Maximum number of threads to search through (default: all).",
+    )
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help="Logging verbosity (default: INFO).",
+    )
+    return parser.parse_args()
 
 
 if __name__ == "__main__":
+    args = parse_args()
+    logging.basicConfig(
+        level=args.log_level,
+        format="%(asctime)s %(levelname)s %(message)s",
+        stream=sys.stdout,
+    )
     service = get_gmail_service()
 
-    # Example: find a thread with an attachment using a Gmail search query
-    # (e.g., subject, sender, or text from the message body)
-    query = "rfc822msgid:CAMVCkZrSS-HCyw_gHyrN01vyrKc=892+B=82FhQt+4P1a+iCLQ@mail.gmail.com"
-    thread_ids = find_thread_ids(service, query=query)
+    verified_ids = load_verified_threads()
+    logger.info("Skipping %d already verified threads.", len(verified_ids))
+
+    # Search every thread that contains at least one attachment
+    thread_ids = find_thread_ids(
+        service,
+        query="has:attachment",
+        max_threads=args.max_threads,
+        skip_ids=verified_ids,
+    )
 
     if not thread_ids:
-        print("No matching threads found.")
+        logger.warning("No unprocessed threads with attachments found.")
     else:
-        print(f"Matching threads: {thread_ids}")
+        logger.info("Found %d new threads with attachments.", len(thread_ids))
         download_attachments_from_threads(service, thread_ids)
