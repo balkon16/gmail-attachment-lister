@@ -1,7 +1,10 @@
 # TODO: make this script runnable in the future (e.g. given the last thread's timestamp)
+# TODO: 15f922b0865d9a44 -> only one out of three images present -> single threadId mode
+# TODO: make some test cases in the GMail inbox (save the threadIDs)
 
 import argparse
 import base64
+import csv
 import logging
 import re
 import sys
@@ -22,6 +25,7 @@ TOKEN_FILE = Path("credentials/token.json")
 OUTPUT_DIR = Path("output")
 INPUT_DIR = Path("input")
 VERIFIED_THREADS_FILE = INPUT_DIR / "verified_threads.txt"
+THREAD_TITLES_FILE = INPUT_DIR / "thread_titles.csv"
 MAX_NUM_RETRIES = 10
 SAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9_.\-]")
 
@@ -86,6 +90,28 @@ def mark_thread_verified(thread_id: str, path: Path = VERIFIED_THREADS_FILE) -> 
         f.write(thread_id + "\n")
 
 
+def get_thread_title(thread: dict[str, Any]) -> str:
+    """Return the thread's title, taken from the first message's Subject."""
+    for message in thread.get("messages", []):
+        for header in message.get("payload", {}).get("headers", []):
+            if header.get("name", "").lower() == "subject":
+                return header.get("value", "")
+    return ""
+
+
+def save_thread_title(
+    thread_id: str, title: str, path: Path = THREAD_TITLES_FILE
+) -> None:
+    """Append a threadId/threadName row to the titles CSV, creating it if needed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not path.exists()
+    with path.open("a", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        if write_header:
+            writer.writerow(["threadId", "threadName"])
+        writer.writerow([thread_id, title])
+
+
 def sanitize_filename(filename: str) -> str:
     """Replace characters outside [A-Za-z0-9_.-] with underscores."""
     name = Path(filename).name
@@ -105,8 +131,11 @@ def download_thread_attachments(
     thread_id: str,
     output_dir: Path,
     saved_files: list[Path],
-) -> None:
-    """Download all attachments from a single thread into ``output_dir``."""
+) -> dict[str, Any]:
+    """Download all attachments from a single thread into ``output_dir``.
+
+    Returns the fetched thread resource.
+    """
     thread = (
         service.users()
         .threads()
@@ -139,12 +168,15 @@ def download_thread_attachments(
             saved_files.append(saved_path)
             logger.info("Saved: %s", saved_path)
 
+    return thread
+
 
 def download_attachments_from_threads(
     creds: Credentials,
     thread_ids: list[str],
     output_dir: Path = OUTPUT_DIR,
     verified_file: Path = VERIFIED_THREADS_FILE,
+    titles_file: Path = THREAD_TITLES_FILE,
     max_workers: int = 10,
 ) -> list[Path]:
     """Download all attachments from the specified thread IDs in parallel.
@@ -166,9 +198,12 @@ def download_attachments_from_threads(
         if service is None:
             service = thread_local.service = build_service(creds)
 
-        download_thread_attachments(service, thread_id, output_dir, saved_files)
+        thread = download_thread_attachments(
+            service, thread_id, output_dir, saved_files
+        )
 
         with verified_lock:
+            save_thread_title(thread_id, get_thread_title(thread), titles_file)
             mark_thread_verified(thread_id, verified_file)
         with counter_lock:
             processed += 1
