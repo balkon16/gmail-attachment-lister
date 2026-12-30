@@ -24,3 +24,5 @@ config/config.ini
 credentials/*
 input/*
 output/*
+
+tests/pytest-cache-files-zdblokhm/README.md

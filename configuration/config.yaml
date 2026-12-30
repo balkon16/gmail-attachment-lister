@@ -1,0 +1,7 @@
+credentials_file: credentials/credentials.json
+token_file: credentials/token.json
+output_dir: output
+input_dir: input
+verified_threads_file: input/verified_threads.txt
+thread_titles_file: input/thread_titles.csv
+max_num_retries: 10

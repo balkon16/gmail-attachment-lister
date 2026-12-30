@@ -1,50 +1,41 @@
 import re
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+
+SAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9_.\-]")
+
 
 class Transformer:
 
+    # TODO: ignore other mimes than pdf, jpg, png, jpeg
+    #  > this should be tested
     @classmethod
-    def extract_emails(cls, text):
-        """
-        Extracts email addresses from a string and returns them as a list.
-        Handles names and angle brackets around the email addresses.
+    def iter_attachment_parts(cls, payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        """Recursively find all MIME parts that are attachments."""
+        filename = payload.get("filename")
+        body = payload.get("body", {})
+        attachment_id = body.get("attachmentId")
 
-        Args:
-          text: The input string.
+        if filename and attachment_id:
+            yield payload
 
-        Returns:
-          A list of email addresses found in the string.  Returns an empty list if no emails are found.
-        """
-        email_pattern = r"<([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})>"
-        emails = re.findall(email_pattern, text)
-        return emails
+        for part in payload.get("parts", []):
+            yield from cls.iter_attachment_parts(part)
 
     @classmethod
-    def get_message_details(cls, message):
-        msg_details = {
-            "id": message["id"]
-        }
+    def get_thread_title(cls, thread: dict[str, Any]) -> str:
+        """Return the thread's title, taken from the first message's Subject."""
+        for message in thread.get("messages", []):
+            for header in message.get("payload", {}).get("headers", []):
+                if header.get("name", "").lower() == "subject":
+                    return header.get("value", "")
+        return ""
 
-        headers_to_get = {'Subject', 'To', 'Cc', 'From'}
-
-        for h in message['payload']['headers']:
-            if h['name'] in headers_to_get:
-                if h['name'] in {'Cc', 'To', 'From'}:
-                    msg_details[h['name']] = re.findall(r"<(.*?)>", h['value'])
-                else:
-                    msg_details[h['name']] = h['value']
-
-        mime_types = {'application/pdf', 'image/png', 'image/jpeg'}
-
-        msg_details['attachments'] = []
-
-        parts = message['payload'].get('parts', [])
-        for p in parts:
-            if p['mimeType'] in mime_types:
-                msg_details['attachments'].append(
-                    {
-                        "id": p['body']['attachmentId'],
-                        "filename": p['filename']
-                    }
-                )
-
-        return msg_details
+    @classmethod
+    def sanitize_filename(cls, filename: str) -> str:
+        """Replace characters outside [A-Za-z0-9_.-] with underscores."""
+        name = Path(filename).name
+        sanitized = SAFE_FILENAME_CHARS.sub("_", name)
+        return sanitized or "_"

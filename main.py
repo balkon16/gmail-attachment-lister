@@ -6,33 +6,39 @@ import argparse
 import base64
 import csv
 import logging
-import re
 import sys
 import threading
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+import yaml
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import Resource, build
 
+from src.modules.transform import Transformer
+
 SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
-CREDENTIALS_FILE = Path("credentials/credentials.json")
-TOKEN_FILE = Path("credentials/token.json")
-OUTPUT_DIR = Path("output")
-INPUT_DIR = Path("input")
-VERIFIED_THREADS_FILE = INPUT_DIR / "verified_threads.txt"
-THREAD_TITLES_FILE = INPUT_DIR / "thread_titles.csv"
-MAX_NUM_RETRIES = 10
-SAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9_.\-]")
+CONFIG_FILE = Path("configuration/config.yaml")
+
+with CONFIG_FILE.open(encoding="utf-8") as _f:
+    _config: dict[str, Any] = yaml.safe_load(_f)
+
+# TODO: get rid of the variables
+CREDENTIALS_FILE = Path(_config["credentials_file"])
+TOKEN_FILE = Path(_config["token_file"])
+OUTPUT_DIR = Path(_config["output_dir"])
+INPUT_DIR = Path(_config["input_dir"])
+VERIFIED_THREADS_FILE = Path(_config["verified_threads_file"])
+THREAD_TITLES_FILE = Path(_config["thread_titles_file"])
+MAX_NUM_RETRIES = int(_config["max_num_retries"])
 
 
 logger = logging.getLogger(__name__)
 
-
+# TODO: put in 'GMailDownloader' module
 def get_credentials() -> Credentials:
     """Authorize the user via OAuth 2.0 and return the credentials."""
     creds: Credentials | None = None
@@ -53,7 +59,7 @@ def get_credentials() -> Credentials:
 
     return creds
 
-
+# TODO: put in 'GMailDownloader' module
 def build_service(creds: Credentials) -> Resource:
     """Build a Gmail API client from the given credentials.
 
@@ -61,20 +67,6 @@ def build_service(creds: Credentials) -> Resource:
     service per thread.
     """
     return build("gmail", "v1", credentials=creds)
-
-
-def iter_attachment_parts(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    """Recursively find all MIME parts that are attachments."""
-    filename = payload.get("filename")
-    body = payload.get("body", {})
-    attachment_id = body.get("attachmentId")
-
-    if filename and attachment_id:
-        yield payload
-
-    for part in payload.get("parts", []):
-        yield from iter_attachment_parts(part)
-
 
 def load_verified_threads(path: Path = VERIFIED_THREADS_FILE) -> set[str]:
     """Load the set of thread IDs that were already fully processed."""
@@ -89,16 +81,6 @@ def mark_thread_verified(thread_id: str, path: Path = VERIFIED_THREADS_FILE) -> 
     with path.open("a", encoding="utf-8") as f:
         f.write(thread_id + "\n")
 
-
-def get_thread_title(thread: dict[str, Any]) -> str:
-    """Return the thread's title, taken from the first message's Subject."""
-    for message in thread.get("messages", []):
-        for header in message.get("payload", {}).get("headers", []):
-            if header.get("name", "").lower() == "subject":
-                return header.get("value", "")
-    return ""
-
-
 def save_thread_title(
     thread_id: str, title: str, path: Path = THREAD_TITLES_FILE
 ) -> None:
@@ -111,21 +93,14 @@ def save_thread_title(
             writer.writerow(["threadId", "threadName"])
         writer.writerow([thread_id, title])
 
-
-def sanitize_filename(filename: str) -> str:
-    """Replace characters outside [A-Za-z0-9_.-] with underscores."""
-    name = Path(filename).name
-    sanitized = SAFE_FILENAME_CHARS.sub("_", name)
-    return sanitized or "_"
-
-
 def save_file(directory: Path, filename: str, data: bytes) -> Path:
     """Save a file, overwriting it if it already exists."""
-    target = directory / sanitize_filename(filename)
+    target = directory / Transformer.sanitize_filename(filename)
     target.write_bytes(data)
     return target
 
 
+# TODO: put in 'GMailDownloader' module
 def download_thread_attachments(
     service: Resource,
     thread_id: str,
@@ -150,7 +125,7 @@ def download_thread_attachments(
         msg_id = message["id"]
         payload = message.get("payload", {})
 
-        for part in iter_attachment_parts(payload):
+        for part in Transformer.iter_attachment_parts(payload):
             filename = part["filename"]
             att_id = part["body"]["attachmentId"]
 
@@ -170,7 +145,7 @@ def download_thread_attachments(
 
     return thread
 
-
+# TODO: put in 'GMailDownloader' module
 def download_attachments_from_threads(
     creds: Credentials,
     thread_ids: list[str],
@@ -203,7 +178,7 @@ def download_attachments_from_threads(
         )
 
         with verified_lock:
-            save_thread_title(thread_id, get_thread_title(thread), titles_file)
+            save_thread_title(thread_id, Transformer.get_thread_title(thread), titles_file)
             mark_thread_verified(thread_id, verified_file)
         with counter_lock:
             processed += 1
@@ -225,7 +200,7 @@ def download_attachments_from_threads(
 
     return saved_files
 
-
+# TODO: put in 'GMailDownloader' module
 def find_thread_ids(
     service: Resource,
     query: str,
@@ -263,7 +238,7 @@ def find_thread_ids(
         thread_ids = thread_ids[:max_threads]
     return thread_ids
 
-
+# TODO: separate module
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Download all attachments from Gmail threads matching a search."
