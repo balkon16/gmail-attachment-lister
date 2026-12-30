@@ -1,6 +1,9 @@
+# TODO: make this script runnable in the future (e.g. given the last thread's timestamp)
+
 import argparse
 import base64
 import logging
+import re
 import sys
 import threading
 from collections.abc import Iterator
@@ -20,6 +23,8 @@ OUTPUT_DIR = Path("output")
 INPUT_DIR = Path("input")
 VERIFIED_THREADS_FILE = INPUT_DIR / "verified_threads.txt"
 MAX_NUM_RETRIES = 10
+SAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9_.\-]")
+
 
 logger = logging.getLogger(__name__)
 
@@ -81,9 +86,16 @@ def mark_thread_verified(thread_id: str, path: Path = VERIFIED_THREADS_FILE) -> 
         f.write(thread_id + "\n")
 
 
+def sanitize_filename(filename: str) -> str:
+    """Replace characters outside [A-Za-z0-9_.-] with underscores."""
+    name = Path(filename).name
+    sanitized = SAFE_FILENAME_CHARS.sub("_", name)
+    return sanitized or "_"
+
+
 def save_file(directory: Path, filename: str, data: bytes) -> Path:
     """Save a file, overwriting it if it already exists."""
-    target = directory / Path(filename).name
+    target = directory / sanitize_filename(filename)
     target.write_bytes(data)
     return target
 
